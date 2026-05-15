@@ -43,6 +43,11 @@ from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
+CSV_DIR = "csv"
+
+def csv_path(filename):
+    return os.path.join(CSV_DIR, filename)
+
 # ══════════════════════════════════════════════════════════
 # CONFIGURACIÓN — edita estos valores
 # ══════════════════════════════════════════════════════════
@@ -95,8 +100,9 @@ CONFIG = {
     "score_min_compra_1oz": 7,
     "score_fisico_min_compra_1oz": 3,
 
-    "physical_debug_file": "debug_ofertas_oro_fisico.csv",
-    "physical_history_file": "historico_primas_oro_fisico.csv",
+    "csv_dir": CSV_DIR,
+    "physical_debug_file": csv_path("debug_ofertas_oro_fisico.csv"),
+    "physical_history_file": csv_path("historico_primas_oro_fisico.csv"),
 
     # Confirmación multiejecución: evita usar como definitiva una oferta que solo apareció una vez.
     # La primera ejecución puede recomendar “comprar si se confirma”; a partir de 2 ejecuciones coherentes sube confianza.
@@ -113,7 +119,15 @@ CONFIG = {
         {"site": "Degussa", "url": "https://shop.degussa-mp.es/oro/barras-oro"},
         {"site": "CIODE", "url": "https://ciode.es/categoria-producto/lingotes-de-oro/"},
     ],
-    "marcas_lingote_1oz": ["valcambi", "pamp", "pamp suisse", "sempsa"],
+    "marcas_lingote_1oz": [
+        "valcambi",
+        "pamp",
+        "pamp suisse",
+        "sempsa",
+        "c hafner",
+        "c.hafner",
+        "hafner"
+    ],
     "excluir_productos_oro": [
         "combibar", "combi bar", "combi-bar", "divisible", "fraccionable",
         "fraccionado", "gift", "regalo", "edición especial", "edicion especial"
@@ -126,7 +140,7 @@ CONFIG = {
     "ticker":            "GC=F",
 
     # Log CSV
-    "log_file":          "registro_dca_oro_v2.csv",
+    "log_file":          csv_path("registro_dca_oro_v2.csv"),
 
     # Frecuencia de chequeo (minutos)
     "frecuencia_min":    60,
@@ -142,6 +156,7 @@ class GoldDCAMonitorV2:
 
     def __init__(self, config):
         self.cfg = config
+        os.makedirs(self.cfg.get("csv_dir", CSV_DIR), exist_ok=True)
         api_key = config.get("anthropic_api_key")
         self.client = anthropic.Anthropic(api_key=api_key) if api_key else None
         self.ultima_alerta = {}
@@ -154,9 +169,10 @@ class GoldDCAMonitorV2:
     # LOG
     # ──────────────────────────────────────────────────────
     def _init_log(self):
+        os.makedirs(self.cfg.get("csv_dir", CSV_DIR), exist_ok=True)
         if not os.path.exists(self.cfg["log_file"]):
-            with open(self.cfg["log_file"], "w", newline="") as f:
-                csv.writer(f).writerow([
+            with open(self.cfg["log_file"], "w", newline="", encoding="utf-8") as f:
+                csv.writer(f, quoting=csv.QUOTE_ALL).writerow([
                     "fecha", "precio_usd", "precio_eur", "caida_pct",
                     "puntuacion", "rsi_d", "rsi_w", "estoc_k", "estoc_d",
                     "macd_div", "bb_toca", "ema200_dist", "vol_ratio",
@@ -280,16 +296,23 @@ class GoldDCAMonitorV2:
             if self._precio_fisico_valido(price):
                 prices.append(price)
         return sorted(set(prices))
-
     def _detectar_marca_lingote(self, text):
         t = (text or "").lower()
+
         if "valcambi" in t:
             return "Valcambi"
+
         if "pamp" in t:
             return "PAMP Suisse"
+
         if "sempsa" in t:
             return "SEMPSA"
+
+        if "hafner" in t or "c hafner" in t or "c.hafner" in t:
+            return "C Hafner"
+
         return None
+
 
     def _producto_excluido_oro(self, text):
         t = (text or "").lower()
@@ -518,7 +541,7 @@ class GoldDCAMonitorV2:
                 score += 1; razones.append("prima razonable")
             else:
                 razones.append("prima alta")
-        if brand in ("Valcambi", "PAMP Suisse", "SEMPSA"):
+        if brand in ("Valcambi", "PAMP Suisse", "SEMPSA", "C Hafner"):
             score += 2; razones.append(f"marca líquida {brand}")
         if spread is not None and spread < self.cfg.get("spread_verificado_max_pct", 7.0):
             score += 1; razones.append("spread verificado <7%")
@@ -714,8 +737,9 @@ class GoldDCAMonitorV2:
                 "physical_confidence", "source_method", "status", "ranking_eligible", "consistency_count", "consistency_ok", "consistency_detail", "url", "matched_text"
             ]
             exists = os.path.exists(path)
+            os.makedirs(self.cfg.get("csv_dir", CSV_DIR), exist_ok=True)
             with open(path, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=cols)
+                writer = csv.DictWriter(f, fieldnames=cols, quoting=csv.QUOTE_ALL)
                 if not exists:
                     writer.writeheader()
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -741,12 +765,19 @@ class GoldDCAMonitorV2:
         consistentes = [o for o in validas if o.get("consistency_ok") is True]
         universo = consistentes if consistentes else validas
 
+        BRAND_PRIORITY = {
+            "Valcambi": 1,
+            "PAMP Suisse": 2,
+            "C Hafner": 3,
+            "SEMPSA": 4,
+        }
+
         return sorted(
             universo,
             key=lambda x: (
                 x.get("sell_price") or 999999,
+                BRAND_PRIORITY.get(x.get("brand"), 99),
                 -(x.get("physical_score") or 0),
-                x.get("premium_pct") if x.get("premium_pct") is not None else 999
             )
         )[0]
 
@@ -760,8 +791,9 @@ class GoldDCAMonitorV2:
                 "sell_price", "buyback_price", "premium_pct", "spread_pct",
                 "physical_score", "physical_confidence", "consistency_count", "consistency_ok", "consistency_detail", "status", "url"
             ]
+            os.makedirs(self.cfg.get("csv_dir", CSV_DIR), exist_ok=True)
             with open(path, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=cols)
+                writer = csv.DictWriter(f, fieldnames=cols, quoting=csv.QUOTE_ALL)
                 if not exists:
                     writer.writeheader()
                 row = {c: "" for c in cols}
@@ -1422,8 +1454,9 @@ No se encontró precio físico fiable en las tiendas configuradas.
 
     def registrar(self, precio, precio_eur, caida_pct, puntuacion,
                   detalle, score_claude, recomendacion, importe, mejor_fisico=None):
-        with open(self.cfg["log_file"], "a", newline="") as f:
-            csv.writer(f).writerow([
+        os.makedirs(self.cfg.get("csv_dir", CSV_DIR), exist_ok=True)
+        with open(self.cfg["log_file"], "a", newline="", encoding="utf-8") as f:
+            csv.writer(f, quoting=csv.QUOTE_ALL).writerow([
                 datetime.now().strftime("%Y-%m-%d %H:%M"),
                 round(precio, 2),
                 round(precio_eur, 2) if precio_eur is not None else "",
