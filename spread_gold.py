@@ -12,6 +12,14 @@ try:
 except Exception:
     yf = None
 
+# Parser genérico compartido con el monitor (JSON-LD, fichas de producto, tarjetas WooCommerce).
+# Se usa para las tiendas sin parser específico (Degussa, CIODE). Mismas reglas que el monitor.
+try:
+    from gold_dca_monitor import CONFIG as MONITOR_CONFIG, GoldDCAMonitorV2
+except Exception as _e:
+    MONITOR_CONFIG, GoldDCAMonitorV2 = None, None
+    print(f"[WARN] Parser genérico no disponible (gold_dca_monitor.py no importable: {_e})")
+
 
 CSV_DIR = "csv"
 SESSION = requests.Session()
@@ -157,9 +165,9 @@ def detect_product_type(product: str) -> Optional[str]:
 
 
 def sanitize_buyback(
-    sell_price: Optional[float],
-    buyback_price: Optional[float],
-    buyback_source: Optional[str],
+        sell_price: Optional[float],
+        buyback_price: Optional[float],
+        buyback_source: Optional[str],
 ) -> Tuple[Optional[float], Optional[str], str]:
     if buyback_price is None:
         return None, None, "OK venta"
@@ -178,17 +186,17 @@ def sanitize_buyback(
 
 
 def build_row(
-    site: str,
-    brand: Optional[str],
-    product: Optional[str],
-    product_type: Optional[str],
-    sell_price: Optional[float],
-    buyback_price: Optional[float],
-    url: str,
-    confidence: str,
-    warning: str,
-    status: str,
-    buyback_source: Optional[str] = None,
+        site: str,
+        brand: Optional[str],
+        product: Optional[str],
+        product_type: Optional[str],
+        sell_price: Optional[float],
+        buyback_price: Optional[float],
+        url: str,
+        confidence: str,
+        warning: str,
+        status: str,
+        buyback_source: Optional[str] = None,
 ) -> Dict:
     buyback_price, buyback_source, clean_status = sanitize_buyback(
         sell_price=sell_price,
@@ -243,16 +251,8 @@ def scrape_andorrano(url: str) -> List[Dict]:
 
     rows = []
 
-    buyback_price = None
-    buyback_match = re.search(
-        r"(?:compra|compramos|recompra).*?(\d{1,3}(?:\.\d{3})*,\d{2})\s*€",
-        text,
-        re.IGNORECASE,
-    )
-
-    if buyback_match:
-        buyback_price = parse_price(buyback_match.group(0))
-
+    # Nota: el precio "compramos" de Andorrano es la recompra genérica de oro 1 oz, no la del lingote
+    # concreto, así que no sirve para calcular spread. Se omite en vez de capturarlo y descartarlo después.
     product_patterns = [
         r"(Lingote de Oro SEMPSA de 1oz.*?\d{1,3}(?:\.\d{3})*,\d{2}\s*€)",
         r"(Lingote de Oro Valcambi de 1oz.*?\d{1,3}(?:\.\d{3})*,\d{2}\s*€)",
@@ -282,12 +282,11 @@ def scrape_andorrano(url: str) -> List[Dict]:
                 product=clean_product,
                 product_type=detect_product_type(clean_product),
                 sell_price=sell_price,
-                buyback_price=buyback_price,
-                buyback_source="generic_1oz_gold",
+                buyback_price=None,
                 url=url,
                 confidence="MEDIUM",
-                warning="Parser Andorrano: validar contra referencia",
-                status="OK compra/recompra",
+                warning="Parser Andorrano: validar contra referencia; recompra genérica no usada",
+                status="OK venta",
             )
         )
 
@@ -347,22 +346,52 @@ def scrape_tu_oro_vale_mas(url: str) -> List[Dict]:
     return rows
 
 
-def scrape_generic(site: str, url: str) -> List[Dict]:
-    html = fetch_html(url)
+def scrape_generic(site: str, url: str, reference_gold_eur: Optional[float] = None) -> List[Dict]:
+    """Tiendas sin parser específico: usa el scraper del monitor (lingotes 1 oz de marcas LBMA)."""
+    if GoldDCAMonitorV2 is None:
+        return [build_row(site, None, None, None, None, None, url, "LOW", "Sin parser específico", "Revisar manualmente")]
 
-    if not html:
-        return [
-            build_row(site, None, None, None, None, None, url, "LOW", "Sin HTML", "No encontrado")
-        ]
+    cfg = dict(
+        MONITOR_CONFIG,
+        tiendas_oro=[{"site": site, "url": url}],
+        physical_debug_file=None,  # no ensuciar el debug del monitor
+    )
+    scraper = GoldDCAMonitorV2.solo_calculo(cfg)
+    try:
+        ofertas = scraper.obtener_precios_oro_fisico(reference_gold_eur)
+    except Exception as e:
+        return [build_row(site, None, None, None, None, None, url, "LOW", f"Error parser genérico: {e}", "No encontrado")]
 
-    return [
-        build_row(site, None, None, None, None, None, url, "LOW", "Sin parser específico", "Revisar manualmente")
-    ]
+    rows = []
+    for o in ofertas:
+        if o.get("sell_price") is None:
+            continue
+        conf = o.get("physical_confidence") or "LOW"
+        conf = "MEDIUM" if conf == "MEDIUM_PENDING" else conf
+        rows.append(build_row(
+            site=site,
+            brand=o.get("brand"),
+            product=o.get("product"),
+            product_type="Lingote estándar 1 oz",
+            sell_price=o.get("sell_price"),
+            buyback_price=o.get("buyback_price"),
+            buyback_source=o.get("source_method"),
+            url=o.get("url") or url,
+            confidence=conf,
+            warning=f"Parser genérico ({o.get('source_method')})",
+            status="OK venta",
+        ))
+
+    if not rows:
+        err = next((o.get("status") for o in ofertas if str(o.get("status", "")).startswith("ERROR")), None)
+        rows.append(build_row(site, None, None, None, None, None, url, "LOW",
+                              err or "Parser genérico sin lingote 1 oz", "No encontrado"))
+    return rows
 
 
 def validate_prices_against_reference(
-    df: pd.DataFrame,
-    reference_gold_eur: Optional[float],
+        df: pd.DataFrame,
+        reference_gold_eur: Optional[float],
 ) -> pd.DataFrame:
     df = df.copy()
     df["reference_gold_eur"] = round(reference_gold_eur, 2) if reference_gold_eur else None
@@ -410,7 +439,10 @@ def scrape_all() -> pd.DataFrame:
             f"EURUSD {eurusd:.4f} | {reference_gold_eur:.2f} €/oz"
         )
 
-    for item in SITES:
+    # Usa la lista de tiendas del monitor si está disponible (una sola lista que mantener)
+    sites = ([t for t in MONITOR_CONFIG.get("tiendas_oro", SITES) if t.get("activa", True)]
+             if MONITOR_CONFIG else SITES)
+    for item in sites:
         site = item["site"]
         url = item["url"]
 
@@ -419,7 +451,7 @@ def scrape_all() -> pd.DataFrame:
         elif site == "Tu Oro Vale Más":
             rows.extend(scrape_tu_oro_vale_mas(url))
         else:
-            rows.extend(scrape_generic(site, url))
+            rows.extend(scrape_generic(site, url, reference_gold_eur))
 
     df = pd.DataFrame(rows)
     df = validate_prices_against_reference(df, reference_gold_eur)
