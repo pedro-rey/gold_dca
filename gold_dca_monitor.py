@@ -1,6 +1,11 @@
 """
 Sistema DCA Oro v6.4 — Monitor con sistema de puntuación de 10 indicadores
 =========================================================================
+Cambios v7.0:
+  - "producto": "monedas" (por defecto) | "lingotes" | "ambos". Monedas bullion 1 oz: Krugerrand, Maple Leaf,
+    Filarmónica, Britannia, Canguro, American Eagle y Buffalo (opcional FNMT y Libertad). Excluye proof,
+    coloreadas, ediciones, tubos y lotes. Cada tienda tiene "url_monedas". Histórico de primas separado.
+
 Cambios v6.9:
   - Coste TOTAL de compra: precio web + recargo por forma de pago + envío (o recogida en Madrid).
     Datos de envío/pago de cada tienda comprobados en sus webs; "forma_pago" y "entrega" en CONFIG.
@@ -102,6 +107,33 @@ def csv_path(filename):
     return os.path.join(CSV_DIR, filename)
 
 # ══════════════════════════════════════════════════════════
+# PERFILES DE PRODUCTO: cómo reconocer una moneda o un lingote de 1 oz
+# ══════════════════════════════════════════════════════════
+MONEDAS_1OZ = {
+    # clave: (nombre, patrones en minúsculas, prioridad a igualdad de precio — menor = más líquida)
+    "krugerrand":  ("Krugerrand", ["krugerrand", "krügerrand", "kruggerand"], 1),
+    "maple":       ("Maple Leaf", ["maple"], 2),
+    "filarmonica": ("Filarmónica", ["filarm", "philharm", "wiener"], 3),
+    "britannia":   ("Britannia", ["britannia"], 4),
+    "canguro":     ("Canguro", ["canguro", "kangaroo", "nugget"], 5),
+    "eagle":       ("American Eagle", ["american eagle", "águila americana", "aguila americana"], 6),
+    "buffalo":     ("American Buffalo", ["buffalo", "búfalo", "bufalo"], 7),
+    "fnmt":        ("FNMT España", ["fnmt", "1,5 euros", "1.5 euros", "oso pardo", "águila imperial",
+                                    "aguila imperial", "caballo cartujano", "cerdo ibérico", "lince ibérico"], 8),
+    "libertad":    ("Libertad", ["libertad"], 9),
+}
+EXCLUIR_MONEDAS = [
+    "proof", "prueba", "colorea", "coloread", "color ", "privy", "lunar", "edición especial", "edicion especial",
+    "regalo", "gift", "lingote", "tubo", "lote", "pack", "monster", "réplica", "replica", "chapad", "bañad",
+    "alto relieve", "high relief", "envejecid", "antiqued", "colección", "coleccion", "segunda mano",
+]
+PRIORIDAD_LINGOTES = {
+    "Valcambi": 1, "PAMP Suisse": 2, "Argor-Heraeus": 3, "Heraeus": 4,
+    "C Hafner": 5, "Umicore": 6, "Metalor": 7, "Degussa": 8, "SEMPSA": 9,
+}
+
+
+# ══════════════════════════════════════════════════════════
 # CONFIGURACIÓN — edita estos valores
 # ══════════════════════════════════════════════════════════
 CONFIG = {
@@ -141,7 +173,7 @@ CONFIG = {
     "scraping_tiendas_activo": True,
     "prima_maxima_normal_pct": 7.5,
     "prima_reducir_pct": 9.0,
-    "prima_minima_retail_pct": 0.0,   # GC=F cotiza algo sobre spot: tiendas baratas salen a ~0,5%
+    "prima_minima_retail_pct": -1.5,  # vs GC=F (futuro, cotiza sobre spot): monedas baratas salen a ~-0,5%; una recompra saldría a -2/-5%
     "prima_maxima_razonable_pct": 18.0,
     "prima_bloqueo_pct": 12.0,
 
@@ -162,7 +194,7 @@ CONFIG = {
     # La primera ejecución puede recomendar “comprar si se confirma”; a partir de 2 ejecuciones coherentes sube confianza.
     "physical_consistency_min_runs": 2,
     "physical_consistency_price_tolerance_pct": 1.5,
-    "physical_consistency_premium_min_pct": 0.0,
+    "physical_consistency_premium_min_pct": -1.5,
     "physical_consistency_premium_max_pct": 12.0,
     "physical_require_consistency_for_action": True,
     "physical_consistency_window_h": 72,   # solo cuentan ejecuciones de las últimas N horas
@@ -175,6 +207,12 @@ CONFIG = {
     # ── COSTE TOTAL DE COMPRA ──
     # Precio web → + recargo de la forma de pago → + envío (o 0 si recoges en Madrid) = lo que pagas.
     # El oro de inversión (lingote ≥995‰) está exento de IVA: los precios web no llevan IVA encima.
+    # ── QUÉ COMPRAR ──
+    # "monedas": monedas bullion de 1 oz · "lingotes": lingotes de 1 oz · "ambos": compara las dos cosas
+    "producto": "monedas",
+    # Monedas que se aceptan (las más líquidas y con menor prima). Disponibles además: "fnmt" (Toro,
+    # Caballo, Oso Pardo, Águila Imperial… de la FNMT) y "libertad" (México), con primas más altas.
+    "monedas_aceptadas": ["krugerrand", "maple", "filarmonica", "britannia", "canguro", "eagle", "buffalo"],
     "forma_pago": "transferencia",   # transferencia | tarjeta | paypal | bizum (la más barata suele ser transferencia)
     "entrega":    "envio",           # envio: a domicilio · recogida: recoges en Madrid si la tienda lo permite
     #
@@ -184,30 +222,39 @@ CONFIG = {
     #   recogida: dirección de recogida en Madrid (None = no hay)
     #   recargos_pago_pct: recargo por forma de pago (lo que no aparece = 0 % / no indicado)
     #   pago_nota: restricciones que conviene saber
+    #   url: catálogo de lingotes · url_monedas: catálogo de monedas (texto o lista de páginas)
     "tiendas_oro": [
         {"site": "Andorrano", "url": "https://www.andorrano-joyeria.com/precio-del-oro",
+         "url_monedas": "https://www.andorrano-joyeria.com/tienda/monedas-de-oro",
          "envio_eur": 15, "recogida": "Madrid, C/ Núñez de Balboa 114",
          "recargos_pago_pct": {"paypal": 4.0}},
         {"site": "Tu Oro Vale Más", "url": "https://www.tuorovalemas.com/lingotes-de-oro/",
+         "url_monedas": "https://www.tuorovalemas.com/monedas-de-oro/",
          "envio_eur": None, "recogida": "Madrid, C/ Velázquez 122",
          "pago_nota": "envío se calcula en el carrito"},
         # Degussa: shop.degussa-mp.es redirige aquí; vende lingote de marca propia "Degussa"
         {"site": "Degussa", "url": "https://degussa.com/es-es/lingotes-de-oro/",
+         "url_monedas": "https://degussa.com/es-es/monedas-de-oro/",
          "envio_eur": 15, "recogida": "Madrid (sucursal Degussa)",
          "solo_formas_pago": ["transferencia"], "pago_nota": "solo transferencia por adelantado"},
         # CIODE: la URL anterior era un artículo del blog, no el catálogo
         {"site": "CIODE", "url": "https://ciode.es/comprar/lingotes-de-oro/",
+         "url_monedas": "https://ciode.es/comprar/monedas-de-oro/1-onza-oro/",
          "envio_eur": 12, "recogida": "Madrid (oficina, con cita)",
          "recargos_pago_pct": {"paypal": 1.8, "tarjeta": 0.8, "bitcoin": 2.0}},
         # ── Añadidas v6.8 ──
         {"site": "The Gold House", "url": "https://www.thegoldhouse.es/3-lingotes-oro",
+         "url_monedas": "https://www.thegoldhouse.es/5-monedas-oro",
          "envio_eur": None, "envio_gratis_desde": 3000, "recogida": "Madrid, C/ Alcalá 337"},
         {"site": "La Dobla", "url": "https://ladoblabullion.com/categoria-producto/todo/lingotes-de-oro/",
+         "url_monedas": "https://ladoblabullion.com/categoria-producto/todo/monedas-de-oro/monedas-de-oro-de-inversion/",
          "envio_eur": 19.95, "recogida": None, "pago_nota": "preparación 72 h; recogida solo en Vigo"},
         {"site": "CMC Metales", "url": "https://www.metalesdeinversioncmc.com/product-category/lingotes-de-oro/",
+         "url_monedas": ["https://www.metalesdeinversioncmc.com/product-category/monedas-de-oro/", "https://www.metalesdeinversioncmc.com/product-category/monedas-de-oro/page/2/", "https://www.metalesdeinversioncmc.com/product-category/monedas-de-oro/page/3/"],
          "envio_eur": None, "recogida": "Madrid, C/ Caléndula 93 (con cita)",
          "pago_nota": "envío no publicado: se ve en el carrito"},
         {"site": "Dracma Metales", "url": "https://www.dracmametales.com/lingotes-de-oro",
+         "url_monedas": "https://www.dracmametales.com/monedas-de-oro",
          "envio_eur": 15, "recogida": None,
          "solo_formas_pago": ["transferencia"], "pago_nota": "tarjeta solo < 2.000 €: 1 oz por transferencia"},
         # activa=False: responden HTTP 403 a peticiones automáticas (26/09/2026). Consúltalas a mano.
@@ -242,6 +289,9 @@ CONFIG = {
 
     # Log CSV
     "log_file":          csv_path("registro_dca_oro_v2.csv"),
+    # Una fila por día de mercado (la del último chequeo), haya o no caída/alerta. Sirve para medir
+    # con datos reales si el score elige mejores días que comprar cualquier día.
+    "registro_diario_file": csv_path("registro_diario_oro.csv"),
 
     # Frecuencia de chequeo (minutos)
     "frecuencia_min":    60,
@@ -264,6 +314,7 @@ CONFIG = {
 
     # ── PRIMA BARATA (alerta independiente del técnico) ──
     "alerta_prima_barata":          True,
+    "reverificar_mejor_oferta":     True,  # reabre la página de la mejor oferta antes de avisar
     "prima_barata_percentil":       10,   # mejor prima actual en el 10% más bajo…
     "prima_barata_ventana_dias":    30,   # …de los últimos 30 días
     "prima_barata_min_ejecuciones": 24,   # histórico mínimo antes de opinar
@@ -288,6 +339,7 @@ class GoldDCAMonitorV2:
 
     def __init__(self, config, verbose=True):
         self.cfg = config
+        self._ajustar_ficheros_por_producto()
         # Niveles en uso en esta ejecución. Los de CONFIG quedan intactos como respaldo manual.
         self.soportes_actuales = list(config.get("soportes", []))
         self.resistencias_actuales = list(config.get("resistencias", []))
@@ -305,9 +357,21 @@ class GoldDCAMonitorV2:
         self.fallos = self.estado.setdefault("fallos", {})  # persiste entre reinicios / --una-vez
         self.ultimo_estado = self.estado.get("ultimo_estado")
         if verbose:
-            print("✅ Monitor DCA Oro v6.9 iniciado")
+            print("✅ Monitor DCA Oro v7.0 iniciado")
             print(f"   Chequeo cada {config['frecuencia_min']} min")
-            print(f"   Umbral mínimo de caída: {config['umbral_minimo']}%\n")
+            print(f"   Umbral mínimo de caída: {config['umbral_minimo']}%")
+            print(f"   Producto: {config.get('producto', 'lingotes')} 1 oz\n")
+
+    def _ajustar_ficheros_por_producto(self):
+        """Histórico/debug de primas separados por producto: mezclar monedas y lingotes falsearía
+        la confirmación multiejecución y el percentil de prima."""
+        prod = self.cfg.get("producto", "lingotes")
+        if prod == "lingotes":
+            return
+        for key in ("physical_history_file", "physical_debug_file"):
+            path = self.cfg.get(key)
+            if path and not path.endswith(f"_{prod}.csv"):
+                self.cfg[key] = path[:-4] + f"_{prod}.csv" if path.endswith(".csv") else path + f"_{prod}"
 
     @classmethod
     def solo_calculo(cls, config):
@@ -466,7 +530,36 @@ class GoldDCAMonitorV2:
             if self._precio_fisico_valido(price):
                 prices.append(price)
         return sorted(set(prices))
+    def _tipo_actual(self):
+        """'moneda' o 'lingote' según lo que se esté buscando en este momento."""
+        t = getattr(self, "_perfil_actual", None)
+        if t:
+            return t
+        return "moneda" if self.cfg.get("producto", "lingotes") == "monedas" else "lingote"
+
+    def _tipos_a_buscar(self):
+        prod = self.cfg.get("producto", "lingotes")
+        return {"monedas": ["moneda"], "lingotes": ["lingote"], "ambos": ["moneda", "lingote"]}.get(prod, ["lingote"])
+
+    @staticmethod
+    def _urls_tienda(tienda, tipo):
+        u = tienda.get("url_monedas") if tipo == "moneda" else tienda.get("url")
+        if not u:
+            return []
+        return list(u) if isinstance(u, (list, tuple)) else [u]
+
+    def _detectar_moneda(self, text):
+        t = (text or "").lower()
+        for clave in self.cfg.get("monedas_aceptadas", list(MONEDAS_1OZ)):
+            nombre, patrones, _ = MONEDAS_1OZ.get(clave, (None, [], 99))
+            if any(pt in t for pt in patrones):
+                return nombre
+        return None
+
     def _detectar_marca_lingote(self, text):
+        """Marca (lingote) o nombre de la moneda, según el producto que se esté buscando."""
+        if self._tipo_actual() == "moneda":
+            return self._detectar_moneda(text)
         t = (text or "").lower()
 
         if "valcambi" in t:
@@ -499,9 +592,46 @@ class GoldDCAMonitorV2:
         return None
 
 
+    # Textos que indican que el producto no se puede comprar ahora. "No disponible" va antes que
+    # cualquier "disponible" suelto, así que no confunde fichas con stock.
+    PATRONES_SIN_STOCK = [
+        r"\bno disponible\b", r"\bagotad[oa]s?\b", r"\bsin stock\b", r"\bfuera de stock\b",
+        r"\bsin existencias\b", r"\bout of stock\b", r"\bsold out\b", r"\bnot available\b",
+        r"\bproducto no disponible\b", r"\bnot in stock\b",
+    ]
+
+    def _detectar_sin_stock(self, text):
+        """True si el texto del bloque dice que el producto está agotado / no disponible."""
+        t = self._normalizar_texto(text).lower()
+        return any(re.search(p, t) for p in self.PATRONES_SIN_STOCK)
+
+    def _disponibilidad_json_ld(self, soup):
+        """Lee schema.org availability del JSON-LD. True = en stock, False = agotado, None = no indicado."""
+        valores = []
+        for script in soup.find_all("script", type="application/ld+json"):
+            try:
+                data = json.loads(script.string or "")
+            except Exception:
+                continue
+            stack = [data]
+            while stack:
+                obj = stack.pop()
+                if isinstance(obj, dict):
+                    av = obj.get("availability")
+                    if isinstance(av, str):
+                        valores.append(av.rsplit("/", 1)[-1].lower())
+                    stack.extend(v for v in obj.values() if isinstance(v, (dict, list)))
+                elif isinstance(obj, list):
+                    stack.extend(obj)
+        if not valores:
+            return None
+        en_stock = {"instock", "limitedavailability", "onlineonly", "instoreonly"}
+        return any(v in en_stock for v in valores)
+
     def _producto_excluido_oro(self, text):
         t = (text or "").lower()
-        return any(term in t for term in self.cfg.get("excluir_productos_oro", []))
+        lista = EXCLUIR_MONEDAS if self._tipo_actual() == "moneda" else self.cfg.get("excluir_productos_oro", [])
+        return any(term in t for term in lista)
 
     def _es_lingote_1oz_objetivo(self, text):
         t = (text or "").lower()
@@ -526,7 +656,7 @@ class GoldDCAMonitorV2:
         for part in parts:
             p = part.strip()
             lower = p.lower()
-            if any(brand in lower for brand in self.cfg.get("marcas_lingote_1oz", [])):
+            if self._detectar_marca_lingote(p) or any(b in lower for b in self.cfg.get("marcas_lingote_1oz", [])):
                 return p[:150]
         return clean[:150]
 
@@ -754,7 +884,7 @@ class GoldDCAMonitorV2:
                 score += 1; razones.append("prima razonable")
             else:
                 razones.append("prima alta")
-        if brand in ("Valcambi", "PAMP Suisse", "SEMPSA", "C Hafner", "Argor-Heraeus", "Heraeus", "Umicore", "Metalor", "Degussa"):
+        if brand:  # solo se detectan marcas/monedas de la lista blanca (LBMA / bullion líquido)
             score += 2; razones.append(f"marca líquida {brand}")
         if spread is not None and spread < self.cfg.get("spread_verificado_max_pct", 7.0):
             score += 1; razones.append("spread verificado <7%")
@@ -820,9 +950,11 @@ class GoldDCAMonitorV2:
 
         self._precio_ref_fisico = precio_ref_eur  # usado por _precio_fisico_valido
         ofertas = []
-        for tienda in self._tiendas_activas():
+        trabajos = [(t, tipo, u) for t in self._tiendas_activas() for tipo in self._tipos_a_buscar()
+                    for u in self._urls_tienda(t, tipo)]
+        for tienda, tipo, url in trabajos:
             site = tienda["site"]
-            url = tienda["url"]
+            self._perfil_actual = tipo
             try:
                 soup = self._fetch_soup(url)
                 blocks = self._extraer_bloques_producto_oro(soup, url)
@@ -834,12 +966,17 @@ class GoldDCAMonitorV2:
                         psoup = self._fetch_soup(link["url"])
                         product_blocks = self._extraer_bloques_producto_oro(psoup, link["url"])
                         json_prices = self._extraer_precio_json_ld(psoup)
+                        disponible = self._disponibilidad_json_ld(psoup)
+                        if disponible is False:
+                            for b in product_blocks:
+                                b["sin_stock"] = True
                         if json_prices:
                             product_blocks.insert(0, {
                                 "text": f"{link['text']} precio JSON-LD {' '.join(str(p) for p in json_prices)} €",
                                 "method": "json_ld",
                                 "url": link["url"],
                                 "forced_prices": json_prices,
+                                "sin_stock": disponible is False,
                             })
                         blocks.extend(product_blocks)
                     except Exception:
@@ -870,6 +1007,7 @@ class GoldDCAMonitorV2:
 
                     oferta = {
                         "site": site,
+                        "tipo": tipo,
                         "brand": self._detectar_marca_lingote(block),
                         "product": self._extraer_nombre_producto_oro(block),
                         "sell_price": round(sell_price, 2),
@@ -885,6 +1023,14 @@ class GoldDCAMonitorV2:
                     }
                     oferta.update(self.calcular_coste_total(tienda, sell_price))
                     oferta = self._validar_oferta_contra_referencia(oferta, precio_ref_eur)
+
+                    # Sin stock: se guarda en debug pero nunca entra en ranking ni en alertas.
+                    oferta["en_stock"] = not (block_info.get("sin_stock") or self._detectar_sin_stock(block))
+                    if not oferta["en_stock"]:
+                        oferta["ranking_eligible"] = False
+                        oferta["physical_confidence"] = "LOW"
+                        oferta["status"] = f"Sin stock en la web; {oferta.get('status', '')}".rstrip("; ")
+                        oferta["physical_score_detail"] = "sin stock"
 
                     consistency_count, consistency_ok, consistency_detail = self._evaluar_consistencia_oferta(oferta)
                     oferta["consistency_count"] = consistency_count
@@ -910,6 +1056,7 @@ class GoldDCAMonitorV2:
             except Exception as e:
                 ofertas.append({
                     "site": site,
+                    "tipo": tipo,
                     "brand": None,
                     "product": None,
                     "sell_price": None,
@@ -925,6 +1072,7 @@ class GoldDCAMonitorV2:
                     "url": url,
                 })
 
+        self._perfil_actual = None
         # Quitar duplicados y ordenar por precio, pero manteniendo confianza/debug.
         clean = []
         seen = set()
@@ -980,8 +1128,16 @@ class GoldDCAMonitorV2:
         if inactivas and al_terminar_tienda:
             al_terminar_tienda(f"⏸️  Desactivadas (activa=False): {', '.join(inactivas)}")
         for i, tienda in enumerate(tiendas, 1):
-            site, url = tienda["site"], tienda["url"]
+            tipo_diag = self._tipos_a_buscar()[0]
+            urls_diag = self._urls_tienda(tienda, tipo_diag)
+            site, url = tienda["site"], (urls_diag[0] if urls_diag else tienda.get("url"))
             n_antes = len(lineas)
+            if not urls_diag:
+                lineas.append(f"⏭️  {site}: sin URL de {tipo_diag}s configurada (añade 'url_monedas' / 'url')")
+                if al_terminar_tienda:
+                    for l in lineas[n_antes:]:
+                        al_terminar_tienda(l)
+                continue
             if al_terminar_tienda:
                 print(f"   … [{i}/{len(tiendas)}] {site}", end="\r", flush=True)
             try:
@@ -997,6 +1153,7 @@ class GoldDCAMonitorV2:
                     lineas.append(f"❌ {site}: HTTP {r.status_code}{' (bloqueo anti-bot)' if bloqueo else ''} — {url}")
                     continue
                 soup = BeautifulSoup(html_txt, "html.parser")
+                self._perfil_actual = tipo_diag
                 bloques = self._extraer_bloques_producto_oro(soup, url)
                 oz = [b for b in bloques if self._es_lingote_1oz_objetivo(b["text"])]
                 con_precio = [b for b in oz if self._extraer_precios_fisicos(b["text"])]
@@ -1059,7 +1216,8 @@ class GoldDCAMonitorV2:
             dif = "" if i == 1 else f" (+{coste - base:,.0f}€)"
             conf = "" if o.get("consistency_ok") else " · sin confirmar"
             sin_env = "" if o.get("coste_total_verificado", True) else " + envío?"
-            lineas.append(f"{i}. {e(o['site'])} · {e(o.get('brand'))} · <b>{coste:,.2f}€</b>{sin_env}{dif} "
+            tipo_txt = f" ({o.get('tipo')})" if self.cfg.get("producto") == "ambos" and o.get("tipo") else ""
+            lineas.append(f"{i}. {e(o['site'])} · {e(o.get('brand'))}{tipo_txt} · <b>{coste:,.2f}€</b>{sin_env}{dif} "
                           f"(web {o['sell_price']:,.2f}€ · prima {o.get('premium_pct') or 0:.2f}%) · "
                           f"{e(self.texto_envio(o))}{conf}")
         return "\n".join(lineas)
@@ -1125,6 +1283,72 @@ class GoldDCAMonitorV2:
         return (f"{total:,.2f}€ total ({p:,.2f} + {' + '.join(extras)}){aviso}" if extras
                 else f"{total:,.2f}€ total{aviso}")
 
+    def reverificar_oferta(self, oferta):
+        """Vuelve a abrir la página de la oferta justo antes de usarla para avisar.
+
+        Devuelve (ok, detalle): True = sigue en stock y a un precio dentro de la tolerancia,
+        False = agotada o el precio ya no aparece, None = no se pudo comprobar (fallo de red).
+        """
+        url = oferta.get("url")
+        if not url:
+            return None, "sin URL para reverificar"
+        tol = float(self.cfg.get("physical_consistency_price_tolerance_pct", 1.5)) / 100
+        precio = float(oferta.get("sell_price") or 0)
+        perfil_prev = getattr(self, "_perfil_actual", None)
+        self._perfil_actual = oferta.get("tipo") or perfil_prev
+        try:
+            soup = self._fetch_soup(url)
+        except Exception as e:
+            self._perfil_actual = perfil_prev
+            return None, f"no se pudo reverificar ({type(e).__name__})"
+        try:
+            if self._disponibilidad_json_ld(soup) is False:
+                return False, "agotada al reverificar (JSON-LD)"
+            marca = oferta.get("brand")
+            precios, agotada = list(self._extraer_precio_json_ld(soup)), False
+            for b in self._extraer_bloques_producto_oro(soup, url):
+                txt = b["text"]
+                if not self._es_lingote_1oz_objetivo(txt):
+                    continue
+                if marca and self._detectar_marca_lingote(txt) != marca:
+                    continue
+                bloque_precios = self._extraer_precios_fisicos(txt)
+                if self._detectar_sin_stock(txt):
+                    if any(abs(pp - precio) <= precio * tol for pp in bloque_precios) or not bloque_precios:
+                        agotada = True
+                    continue
+                precios.extend(bloque_precios)
+            cerca = [pp for pp in precios if abs(pp - precio) <= precio * tol]
+            if cerca:
+                actual = min(cerca, key=lambda pp: abs(pp - precio))
+                cambio = (actual - precio) / precio * 100 if precio else 0
+                return True, f"reverificada: en stock a {actual:,.2f} € ({cambio:+.2f}%)"
+            if agotada:
+                return False, "agotada al reverificar"
+            return False, f"precio {precio:,.2f} € ya no aparece en la página (±{tol*100:.1f}%)"
+        finally:
+            self._perfil_actual = perfil_prev
+
+    def mejor_oferta_reverificada(self, ofertas, max_intentos=3):
+        """Mejor oferta, pero comprobando su página otra vez. Si falla, pasa a la siguiente."""
+        mejor = self.resumir_mejor_oferta_oro_fisico(ofertas)
+        if not self.cfg.get("reverificar_mejor_oferta", True):
+            return mejor
+        for _ in range(max_intentos):
+            if not mejor:
+                return None
+            ok, detalle = self.reverificar_oferta(mejor)
+            mejor["reverificada"] = ok
+            mejor["status"] = f"{mejor.get('status', '')}; {detalle}".lstrip("; ")
+            print(f"    🔁 {esc(mejor.get('site'))} {esc(mejor.get('brand'))}: {detalle}")
+            if ok is not False:
+                return mejor   # True = confirmada; None = sin red, se usa como antes pero queda anotado
+            mejor["ranking_eligible"] = False
+            mejor["physical_confidence"] = "LOW"
+            time.sleep(float(self.cfg.get("pausa_entre_peticiones_s", 0.5)))
+            mejor = self.resumir_mejor_oferta_oro_fisico(ofertas)
+        return mejor
+
     def resumir_mejor_oferta_oro_fisico(self, ofertas):
         """Devuelve la mejor oferta válida.
 
@@ -1140,10 +1364,8 @@ class GoldDCAMonitorV2:
         consistentes = [o for o in validas if o.get("consistency_ok") is True]
         universo = consistentes if consistentes else validas
 
-        BRAND_PRIORITY = {
-            "Valcambi": 1, "PAMP Suisse": 2, "Argor-Heraeus": 3, "Heraeus": 4,
-            "C Hafner": 5, "Umicore": 6, "Metalor": 7, "Degussa": 8, "SEMPSA": 9,
-        }
+        BRAND_PRIORITY = dict(PRIORIDAD_LINGOTES)
+        BRAND_PRIORITY.update({nombre: prio for nombre, _, prio in MONEDAS_1OZ.values()})
 
         return sorted(
             universo,
@@ -1527,7 +1749,7 @@ Responde ÚNICAMENTE en JSON exacto, sin texto adicional:
             return {
                 "onzas": 0,
                 "accion": "NO COMPRAR TODAVÍA",
-                "detalle": "No hay precio físico fiable de lingote 1 oz. Confirma tienda/precio antes de ejecutar.",
+                "detalle": "No hay precio físico fiable de 1 oz (moneda/lingote). Confirma tienda/precio antes de ejecutar.",
                 "conviccion": "BAJA",
             }
 
@@ -1893,6 +2115,52 @@ No se encontró precio físico fiable en las tiendas configuradas.
             return False
 
 
+    COLS_DIARIO = [
+        "fecha", "hora", "precio_usd", "precio_eur", "caida_pct", "score", "puntos",
+        "senal", "accion", "onzas", "tienda", "marca", "prima_pct", "coste_total",
+        "prima_percentil", "reverificada",
+    ]
+
+    def registrar_dia(self, precio, precio_eur, caida_pct, puntuacion, detalle, accion,
+                      caida_activa, mejor_fisico, info_prima, ahora=None):
+        """Guarda/actualiza la fila de HOY en el registro diario (una por día, la del último chequeo)."""
+        path = self.cfg.get("registro_diario_file")
+        if not path:
+            return
+        ahora = ahora or datetime.now()
+        mf = mejor_fisico or {}
+        onzas = int((accion or {}).get("onzas", 0) or 0)
+        fila = {
+            "fecha": ahora.strftime("%Y-%m-%d"), "hora": ahora.strftime("%H:%M"),
+            "precio_usd": round(precio, 2) if precio else "",
+            "precio_eur": round(precio_eur, 2) if precio_eur else "",
+            "caida_pct": round(caida_pct, 2) if caida_pct is not None else "",
+            "score": puntuacion,
+            "puntos": "|".join(f"{k}:{v.get('pts', 0)}" for k, v in (detalle or {}).items()
+                               if isinstance(v, dict)),
+            "senal": bool(caida_activa and onzas > 0),
+            "accion": (accion or {}).get("accion", ""), "onzas": onzas,
+            "tienda": mf.get("site", ""), "marca": mf.get("brand", ""),
+            "prima_pct": mf.get("premium_pct", ""), "coste_total": mf.get("coste_total", ""),
+            "prima_percentil": round(info_prima["percentil"]) if info_prima and info_prima.get("percentil") is not None else "",
+            "reverificada": mf.get("reverificada", ""),
+        }
+        try:
+            filas = []
+            if os.path.exists(path):
+                with open(path, newline="", encoding="utf-8") as f:
+                    filas = [r for r in csv.DictReader(f) if r.get("fecha") != fila["fecha"]]
+            filas.append(fila)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=self.COLS_DIARIO, quoting=csv.QUOTE_ALL, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(filas)
+            os.replace(tmp, path)   # escritura atómica: un corte a mitad no deja el fichero roto
+        except Exception as e:
+            print(f"⚠️ Registro diario: {e}")
+
     def registrar(self, precio, precio_eur, caida_pct, puntuacion,
                   detalle, score_claude, recomendacion, importe, mejor_fisico=None):
         os.makedirs(self.cfg.get("csv_dir", CSV_DIR), exist_ok=True)
@@ -1963,7 +2231,10 @@ No se encontró precio físico fiable en las tiendas configuradas.
         # 2.b Precios físicos 1 oz en tiendas. Complementa la decisión con DÓNDE comprar.
         ofertas_fisicas = self.obtener_precios_oro_fisico(precio_eur)
         self._ofertas_actuales = ofertas_fisicas
-        mejor_fisico = self.resumir_mejor_oferta_oro_fisico(ofertas_fisicas)
+        # Con mercado abierto se reabre la página de la mejor oferta: no avisar de algo agotado o con
+        # otro precio. En consulta (mercado cerrado / comandos) basta con el ranking.
+        mejor_fisico = (self.resumir_mejor_oferta_oro_fisico(ofertas_fisicas) if solo_consulta
+                        else self.mejor_oferta_reverificada(ofertas_fisicas))
         # Histórico físico en CADA chequeo y de TODAS las ofertas plausibles (no solo la mejor ni solo con alerta),
         # para que la confirmación multiejecución pueda acumular ejecuciones de verdad.
         for o in ofertas_fisicas:
@@ -2078,7 +2349,7 @@ No se encontró precio físico fiable en las tiendas configuradas.
                     f"{o['site']} {o['sell_price']:,.0f}€ ({o.get('premium_pct') or 0:+.1f}%)" for o in top[:6]))
             sin_precio = [t["site"] for t in self._tiendas_activas() if t["site"] not in vistos]
             if sin_precio:
-                print(f"      Sin precio válido: {', '.join(sin_precio)}  (ver csv/debug_ofertas_oro_fisico.csv)")
+                print(f"      Sin precio válido: {', '.join(sin_precio)}  (ver {self.cfg.get('physical_debug_file')} o --tiendas)")
         elif self.cfg.get("scraping_tiendas_activo", True):
             print(f"  🏪  Mejor físico:    N/D — no se encontró precio fiable")
         print(SEP)
@@ -2231,6 +2502,9 @@ No se encontró precio físico fiable en las tiendas configuradas.
         if solo_consulta:
             print("    ℹ️  Mercado cerrado: datos del último cierre, sin alertas ni histórico.")
             return
+
+        self.registrar_dia(precio, precio_eur, caida_pct, puntuacion_parcial, detalle_parcial,
+                           accion_previa, caida_activa, mejor_fisico, info_prima)
 
         # Alerta de prima barata: independiente de la señal técnica
         if self.alertar_prima_barata(mejor_fisico, info_prima, precio_eur, cartera):
@@ -2763,6 +3037,12 @@ No se encontró precio físico fiable en las tiendas configuradas.
             h["premium_pct"] = pd.to_numeric(h["premium_pct"], errors="coerce")
             dias = int(self.cfg.get("prima_barata_ventana_dias", 30))
             h = h[(h["ts"] >= datetime.now() - timedelta(days=dias)) & h["premium_pct"].notna()]
+            # Las ofertas agotadas (guardadas antes del filtro de stock) tienen primas que no se podían
+            # pagar: si entran, la "mejor prima" histórica sale artificialmente baja.
+            texto = (h.get("product", pd.Series("", index=h.index)).fillna("").astype(str) + " "
+                     + h.get("status", pd.Series("", index=h.index)).fillna("").astype(str))
+            sin_stock = texto.apply(self._detectar_sin_stock) | texto.str.lower().str.contains("sin stock en la web")
+            h = h[~sin_stock]
             por_ejecucion = h.groupby("timestamp")["premium_pct"].min()
         except Exception as e:
             print(f"⚠️ Percentil prima: {e}")

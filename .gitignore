@@ -1,2 +1,7 @@
 /.idea/
 /.bash_profile
+
+# Secretos y basura local
+.zshrc
+__pycache__/
+*.bak_*
